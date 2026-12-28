@@ -1,0 +1,6 @@
+{
+  "name": "AI Islam",
+  "description": "An Islamic AI assistant inspired by Al-Maktaba Al-Shamela with fast multilingual chat, voice, image Q&A, settings, and admin controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

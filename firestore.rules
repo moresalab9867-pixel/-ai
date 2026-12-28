@@ -1,0 +1,257 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helper Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn() &&
+        'email_verified' in request.auth.token &&
+        'email' in request.auth.token &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email == 'hajisab9867@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() ||
+        (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isValidLang(code) {
+      return code is string && code in ['en', 'ps', 'ar', 'ur', 'fa', 'tr', 'id', 'ms', 'bn', 'fr'];
+    }
+
+    // --- Entity Validation Helpers ---
+    function isValidUserProfile(data) {
+      return data.userId is string && data.userId.size() <= 128 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        isValidOptionalString(data, 'email', 160) &&
+        isValidLang(data.preferredLanguage) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidConversation(data) {
+      return data.userId is string && data.userId.size() <= 128 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+        isValidLang(data.languageCode) &&
+        data.messageCount is int && data.messageCount >= 0 && data.messageCount <= 5000 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidChatMessage(data) {
+      return data.userId is string && data.userId.size() <= 128 &&
+        data.conversationId is string && isValidId(data.conversationId) &&
+        data.role is string && data.role in ['user', 'assistant'] &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 24000 &&
+        data.attachedImage is bool &&
+        data.references is list && data.references.size() <= 10 &&
+        (data.references.size() == 0 || data.references[0] is string) &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    function isValidAppConfig(data) {
+      return data.appNameEn is string && data.appNameEn.size() >= 1 && data.appNameEn.size() <= 40 &&
+        data.appNamePs is string && data.appNamePs.size() >= 1 && data.appNamePs.size() <= 60 &&
+        data.announcementTitle is string && data.announcementTitle.size() <= 120 &&
+        data.announcementBody is string && data.announcementBody.size() <= 600 &&
+        data.announcementActive is bool &&
+        isValidLang(data.defaultLanguage) &&
+        data.themePreset is string && data.themePreset in ['emerald', 'midnight', 'sapphire', 'amber', 'rose'] &&
+        data.backgroundPreset is string && data.backgroundPreset in ['clean', 'parchment', 'emerald_geo'] &&
+        isValidOptionalString(data, 'heroImageUrl', 500) &&
+        isValidOptionalString(data, 'assistantAvatarUrl', 500) &&
+        isValidOptionalString(data, 'supportContact', 200) &&
+        isValidOptionalString(data, 'systemPromptExtra', 1500) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidVisitorStats(data) {
+      return data.totalVisits is int && data.totalVisits >= 1 && data.totalVisits <= 1000000000 &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidSupportTicket(data) {
+      return data.userId is string && data.userId.size() <= 128 &&
+        isValidOptionalString(data, 'userEmail', 160) &&
+        data.subject is string && data.subject.size() >= 2 && data.subject.size() <= 120 &&
+        data.message is string && data.message.size() >= 4 && data.message.size() <= 2000 &&
+        data.status is string && data.status in ['open', 'replied', 'closed'] &&
+        isValidOptionalString(data, 'adminReply', 2000) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    // --- Admin Marker Collection (read-only from client) ---
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && (request.auth.uid == adminId || isBootstrappedAdmin());
+      allow list: if isBootstrappedAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // --- User Profiles (Strict PII Isolation) ---
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isBootstrappedAdmin();
+
+      allow create: if isSignedIn() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        incoming().keys().hasAll(['userId', 'displayName', 'preferredLanguage', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'displayName', 'email', 'preferredLanguage', 'createdAt', 'updatedAt']) &&
+        incoming().userId == request.auth.uid &&
+        isValidUserProfile(incoming());
+
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        request.auth.uid == userId &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'preferredLanguage', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+
+      // --- User-Scoped Conversations ---
+      match /conversations/{conversationId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(conversationId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && request.auth.uid == userId;
+
+        allow create: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(conversationId) &&
+          request.auth.uid == userId &&
+          incoming().keys().hasAll(['userId', 'title', 'languageCode', 'messageCount', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'title', 'languageCode', 'messageCount', 'createdAt', 'updatedAt']) &&
+          incoming().userId == request.auth.uid &&
+          isValidConversation(incoming());
+
+        allow update: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(conversationId) &&
+          isValidConversation(incoming()) &&
+          request.auth.uid == userId &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'languageCode', 'messageCount', 'updatedAt']);
+
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(conversationId) && request.auth.uid == userId;
+
+        // --- User-Scoped Messages ---
+        match /messages/{messageId} {
+          allow get: if isSignedIn() && isValidId(userId) && isValidId(conversationId) && isValidId(messageId) && request.auth.uid == userId;
+          allow list: if isSignedIn() && request.auth.uid == userId;
+
+          allow create: if isSignedIn() &&
+            isValidId(userId) &&
+            isValidId(conversationId) &&
+            isValidId(messageId) &&
+            request.auth.uid == userId &&
+            incoming().keys().hasAll(['userId', 'conversationId', 'role', 'text', 'attachedImage', 'references', 'createdAt']) &&
+            incoming().keys().hasOnly(['userId', 'conversationId', 'role', 'text', 'attachedImage', 'references', 'createdAt']) &&
+            incoming().userId == request.auth.uid &&
+            incoming().conversationId == conversationId &&
+            isValidChatMessage(incoming());
+
+          allow update: if false;
+
+          allow delete: if isSignedIn() && isValidId(userId) && isValidId(conversationId) && isValidId(messageId) && request.auth.uid == userId;
+        }
+      }
+    }
+
+    // --- Global App Config (Read by signed-in users, Write by Admin) ---
+    match /appConfig/{configId} {
+      allow get: if isSignedIn() && configId == 'global';
+      allow list: if false;
+
+      allow create: if isAdmin() &&
+        configId == 'global' &&
+        incoming().keys().hasAll(['appNameEn', 'appNamePs', 'announcementTitle', 'announcementBody', 'announcementActive', 'defaultLanguage', 'themePreset', 'backgroundPreset', 'updatedAt']) &&
+        incoming().keys().hasOnly(['appNameEn', 'appNamePs', 'announcementTitle', 'announcementBody', 'announcementActive', 'defaultLanguage', 'themePreset', 'backgroundPreset', 'heroImageUrl', 'assistantAvatarUrl', 'supportContact', 'systemPromptExtra', 'updatedAt']) &&
+        isValidAppConfig(incoming());
+
+      allow update: if isAdmin() &&
+        configId == 'global' &&
+        isValidAppConfig(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['appNameEn', 'appNamePs', 'announcementTitle', 'announcementBody', 'announcementActive', 'defaultLanguage', 'themePreset', 'backgroundPreset', 'heroImageUrl', 'assistantAvatarUrl', 'supportContact', 'systemPromptExtra', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    // --- Visitor Stats (Safe +1 increment for signed-in users, full control for Admin) ---
+    match /visitorStats/{statsId} {
+      allow get: if isSignedIn() && statsId == 'global';
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+        statsId == 'global' &&
+        incoming().keys().hasAll(['totalVisits', 'updatedAt']) &&
+        incoming().keys().hasOnly(['totalVisits', 'updatedAt']) &&
+        incoming().totalVisits == 1 &&
+        isValidVisitorStats(incoming());
+
+      allow update: if isSignedIn() &&
+        statsId == 'global' &&
+        isValidVisitorStats(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['totalVisits', 'updatedAt']) &&
+        (isAdmin() || incoming().totalVisits == existing().totalVisits + 1);
+
+      allow delete: if false;
+    }
+
+    // --- Support Tickets (Owner or Admin) ---
+    match /supportTickets/{ticketId} {
+      allow get: if isSignedIn() && isValidId(ticketId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isBootstrappedAdmin());
+
+      allow create: if isSignedIn() &&
+        isValidId(ticketId) &&
+        incoming().keys().hasAll(['userId', 'subject', 'message', 'status', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'userEmail', 'subject', 'message', 'status', 'adminReply', 'createdAt', 'updatedAt']) &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'open' &&
+        !('adminReply' in incoming()) &&
+        isValidSupportTicket(incoming());
+
+      allow update: if isSignedIn() &&
+        isValidId(ticketId) &&
+        isValidSupportTicket(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminReply', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(ticketId) && (existing().userId == request.auth.uid || isAdmin());
+    }
+  }
+}
